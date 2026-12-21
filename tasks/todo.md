@@ -260,7 +260,9 @@ requires `content: str` (an assistant tool-call message has `null`), `tools`
 is never forwarded, and `tool_calls` are dropped from the response. If tool
 messages did get through, each step would bump `turn_count` (inflating the
 threshold), re-route mid-turn, and write a near-duplicate `decision_history`
-row (fake bank evidence: 10 steps clear `MIN_OBSERVATIONS`).
+row per step. (Those rows are unscored, so the router skips them; the cost is
+duplicate history, embedding work, and `batch_job` picking a mid-chain step
+as the session's representative decision.)
 
 Turn boundary: last message role `user` starts a turn; role `tool` continues it.
 
@@ -270,10 +272,15 @@ Turn boundary: last message role `user` starts a turn; role `tool` continues it.
       the model returned tool calls; response body returns them
 - [x] `sessions.current_tier` (idempotent `ALTER ... ADD COLUMN IF NOT EXISTS`)
 - [x] New turn: classify as today, store the tier on the session
-- [x] Continuation with a known session: reuse stored tier, no `process_turn`,
-      no classify, no `decision_history` row
-- [x] Continuation without a known session: classify (stateless), still no
-      `decision_history` row
+- [x] Continuation of the session's current turn (matched by a turn key:
+      index + text of the opening user message): reuse stored tier, no
+      `process_turn`, no classify, no `decision_history` row
+- [x] Any other continuation (no session, unknown session, or a stale turn
+      after a newer user message): classify statelessly; writes no session
+      row, no tier, no `decision_history` row
+- [x] Content required except on assistant tool-call messages; empty
+      `messages` is a 422
+- [x] Provider 400/422 -> gateway 400, not counted toward tier cooldown
 - [x] Tests replaying a tool chain through the HTTP layer
 
 Blocked: live check. NRP returns 403 for the `.env` token (chat endpoint,
@@ -305,9 +312,12 @@ Built and tested offline. Not yet verified against real NRP models.
 - Suite: 458 passed, 29 skipped (`test_coding_tasks.py` excluded, node v26).
 
 Open:
-- Live tool probe per rung once the NRP token works
-  (`scratchpad tool_probe.py` pattern: one `read_file` tool, check each rung
-  returns a well-formed call). Gate weak rungs when `tools` is present.
+- Live check once the NRP token works, gating rollout: a full round trip
+  THROUGH THE GATEWAY (tool call out, tool result replayed, final answer) for
+  every model that can serve tool traffic, primaries AND breaker fallbacks.
+  Assert the call schema, that the continuation stays on the turn's tier, and
+  that it completes. Gate any model that fails when `tools` is present. A
+  direct one-shot litellm probe per primary is only a first filter.
 - Next gaps for real agent harnesses: `stream: true` is silently ignored
   (client gets JSON, not SSE) and array-form `content` is a 422.
 - Stickiness is per tier, not per model: the breaker can fail over to the

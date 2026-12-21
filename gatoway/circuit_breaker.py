@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+
+import litellm
 from dataclasses import dataclass, field
 
 from gatoway.providers import (
@@ -40,6 +42,10 @@ class TierInCooldownError(Exception):
         super().__init__(
             f"tier '{tier}' is in cooldown for another {retry_after:.1f}s"
         )
+
+
+# Upstream 400/422: the request was refused, the provider is up.
+REQUEST_REJECTED = (litellm.BadRequestError, litellm.UnprocessableEntityError)
 
 
 @dataclass
@@ -135,8 +141,12 @@ class CircuitBreaker:
                 await self._record_success(tier)
                 return response
 
-        await self._record_failure(tier)
         assert last_exc is not None
+        # A provider rejecting the request itself (e.g. a malformed `tools`
+        # schema) says nothing about the tier's health; don't let it cool the
+        # tier down for everyone else.
+        if not isinstance(last_exc, REQUEST_REJECTED):
+            await self._record_failure(tier)
         raise last_exc
 
 

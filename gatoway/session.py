@@ -143,17 +143,18 @@ class SessionTracker:
             task_keywords=keywords,
         )
 
-    async def resume_turn(self, session_id) -> tuple[TurnResult, str] | None:
-        """Tool-result request inside the current user turn: return the
-        session's state and the tier chosen at the turn's start, changing
-        nothing. None if the session is unknown or has no tier yet.
+    async def resume_turn(self, session_id, turn_key: str) -> tuple[TurnResult, str | None] | None:
+        """Tool-result request: return the session's state, plus the tier
+        recorded for `turn_key` if that is still the session's current turn
+        (None for a stale or unrecorded turn). Changes nothing. None if the
+        session is unknown.
         """
         row = await self.pool.fetchrow(
-            "SELECT task_keywords, turn_count, current_threshold, current_tier "
+            "SELECT task_keywords, turn_count, current_threshold, current_tier, current_turn_key "
             "FROM sessions WHERE session_id = $1",
             session_id,
         )
-        if row is None or row["current_tier"] is None:
+        if row is None:
             return None
         turn = TurnResult(
             same_session=True,
@@ -161,13 +162,14 @@ class SessionTracker:
             current_threshold=row["current_threshold"],
             task_keywords=row["task_keywords"] or [],
         )
-        return turn, row["current_tier"]
+        tier = row["current_tier"] if row["current_turn_key"] == turn_key else None
+        return turn, tier
 
-    async def record_tier(self, session_id, tier: str) -> None:
+    async def record_tier(self, session_id, turn_key: str, tier: str) -> None:
         """Remember the tier that serves this user turn's tool calls."""
         await self.pool.execute(
-            "UPDATE sessions SET current_tier = $2 WHERE session_id = $1",
-            session_id, tier,
+            "UPDATE sessions SET current_tier = $2, current_turn_key = $3 WHERE session_id = $1",
+            session_id, tier, turn_key,
         )
 
     async def process_turn(self, session_id, text: str) -> TurnResult:

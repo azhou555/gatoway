@@ -143,6 +143,33 @@ class SessionTracker:
             task_keywords=keywords,
         )
 
+    async def resume_turn(self, session_id) -> tuple[TurnResult, str] | None:
+        """Tool-result request inside the current user turn: return the
+        session's state and the tier chosen at the turn's start, changing
+        nothing. None if the session is unknown or has no tier yet.
+        """
+        row = await self.pool.fetchrow(
+            "SELECT task_keywords, turn_count, current_threshold, current_tier "
+            "FROM sessions WHERE session_id = $1",
+            session_id,
+        )
+        if row is None or row["current_tier"] is None:
+            return None
+        turn = TurnResult(
+            same_session=True,
+            turn_count=row["turn_count"] or 0,
+            current_threshold=row["current_threshold"],
+            task_keywords=row["task_keywords"] or [],
+        )
+        return turn, row["current_tier"]
+
+    async def record_tier(self, session_id, tier: str) -> None:
+        """Remember the tier that serves this user turn's tool calls."""
+        await self.pool.execute(
+            "UPDATE sessions SET current_tier = $2 WHERE session_id = $1",
+            session_id, tier,
+        )
+
     async def process_turn(self, session_id, text: str) -> TurnResult:
         """Subsequent request in a (possibly) existing session: check
         keyword overlap to decide same-vs-new session, bump turn_count,

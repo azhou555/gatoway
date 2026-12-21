@@ -74,3 +74,29 @@ def test_every_characterized_candidate_is_reachable_without_alias_rungs():
         "openai/kimi",
     }
     assert len({rung.primary for rung in MODEL_LADDER}) == len(MODEL_LADDER)
+
+
+async def test_tool_calls_are_returned_without_reasoning_as_content(monkeypatch):
+    import litellm
+    import gatoway.providers as module
+    call = {"id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "app.py"}'}}
+
+    async def fake(**kwargs):
+        assert kwargs["tools"] == [{"type": "function", "function": {"name": "read_file"}}]
+        return litellm.ModelResponse(
+            choices=[{"finish_reason": "tool_calls", "index": 0, "message": {
+                "role": "assistant", "content": None, "tool_calls": [call],
+                "reasoning_content": "I should read the file first.",
+            }}],
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )
+
+    monkeypatch.setattr(module.litellm, "acompletion", fake)
+    monkeypatch.setenv("NRP_API_KEY", "test")
+    answer = await module.call_provider(
+        "openai/glm-5", [], tools=[{"type": "function", "function": {"name": "read_file"}}],
+    )
+    assert answer.content == ""
+    assert answer.finish_reason == "tool_calls"
+    assert answer.tool_calls == [call]

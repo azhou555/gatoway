@@ -249,3 +249,72 @@ Then, in order:
 Environment: 10 `tests/test_coding_tasks.py` tests fail on host node v26 (it
 rejects `--experimental-transform-types`). They pass on node 22. The Docker
 grader is unaffected.
+
+---
+
+# Plan: tool-call pass-through with per-turn routing (2026-12-21)
+
+Idea from Fireworks Nexus: route once per user turn, and let that model serve
+the turn's tool calls. gatoway can't take agentic traffic today. `ChatMessage`
+requires `content: str` (an assistant tool-call message has `null`), `tools`
+is never forwarded, and `tool_calls` are dropped from the response. If tool
+messages did get through, each step would bump `turn_count` (inflating the
+threshold), re-route mid-turn, and write a near-duplicate `decision_history`
+row (fake bank evidence: 10 steps clear `MIN_OBSERVATIONS`).
+
+Turn boundary: last message role `user` starts a turn; role `tool` continues it.
+
+- [x] Request: `content` optional; accept `tool_calls`, `tool_call_id`, `name`;
+      request-level `tools`, `tool_choice` forwarded to the provider call
+- [x] `ProviderResponse.tool_calls`; skip the reasoning-content fallback when
+      the model returned tool calls; response body returns them
+- [x] `sessions.current_tier` (idempotent `ALTER ... ADD COLUMN IF NOT EXISTS`)
+- [x] New turn: classify as today, store the tier on the session
+- [x] Continuation with a known session: reuse stored tier, no `process_turn`,
+      no classify, no `decision_history` row
+- [x] Continuation without a known session: classify (stateless), still no
+      `decision_history` row
+- [x] Tests replaying a tool chain through the HTTP layer
+
+Blocked: live check. NRP returns 403 for the `.env` token (chat endpoint,
+empty body; `/models` is public). Once refreshed, rerun the per-rung tool
+probe; any rung that can't emit valid tool calls needs a capability gate when
+`tools` is present. Until then tool pass-through is unverified against real
+providers.
+
+## Review (2026-12-21)
+
+Built and tested offline. Not yet verified against real NRP models.
+
+- `tests/test_tool_turns.py` replays tool chains through the HTTP layer with
+  an in-memory sessions table: one classify per user turn, tool steps keep the
+  turn's tier, `turn_count` stays put, one `decision_history` row per turn,
+  `tools`/tool messages reach the provider, `tool_calls` come back with
+  `content: null`. All 4 fail on the pre-change code.
+- `test_providers.py`: a real `litellm.ModelResponse` with tool calls returns
+  them and does not promote `reasoning_content` to the answer.
+- Real SQL checked against a throwaway Postgres DB: `migrate` twice
+  (idempotent), `resume_turn` None before a tier, tier round-trips after
+  `record_tier`. Dev `gatoway` DB migrated 2026-12-21. Any other DB the
+  gateway runs against must be migrated first: `record_tier` runs on every
+  new turn, so a missing column 500s plain chat too. Eval DBs are unaffected
+  (eval.py never uses `SessionTracker`).
+- A turn's bank row carries the first step's response embedding (often
+  tool-call JSON). Nothing scores from it: `batch_job` copies it forward,
+  the router reads only `input_embedding` + effectiveness.
+- Suite: 458 passed, 29 skipped (`test_coding_tasks.py` excluded, node v26).
+
+Open:
+- Live tool probe per rung once the NRP token works
+  (`scratchpad tool_probe.py` pattern: one `read_file` tool, check each rung
+  returns a well-formed call). Gate weak rungs when `tools` is present.
+- Next gaps for real agent harnesses: `stream: true` is silently ignored
+  (client gets JSON, not SSE) and array-form `content` is a 422.
+- Stickiness is per tier, not per model: the breaker can fail over to the
+  tier's second provider mid-turn.
+- A long tool chain can outgrow the stored tier's context window, and the
+  breaker's estimate counts only message `content` (not `tools` schemas or
+  tool-call arguments), so an oversized turn may reach the provider and fail
+  there rather than get a clean 400. No mid-turn escalation.
+- Bank evidence is all tool-free prompts, so routing tool-heavy turns to cheap
+  rungs is unmeasured.

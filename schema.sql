@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     current_threshold FLOAT DEFAULT 0.5 -- shifted live during the session
 );
 
+-- Tier chosen at the start of the current user turn; tool-result requests in
+-- that turn reuse it instead of re-routing.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS current_tier TEXT;
+
 CREATE TABLE IF NOT EXISTS decision_history (
     routing_id UUID PRIMARY KEY,
     session_id UUID REFERENCES sessions(session_id),

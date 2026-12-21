@@ -119,6 +119,7 @@ class ProviderResponse:
     cost_cents: float
     raw: Any = field(repr=False)
     finish_reason: str | None = None
+    tool_calls: list[dict] | None = None
 
 
 def cost_cents(model: str, input_tokens: int, output_tokens: int) -> float:
@@ -152,8 +153,10 @@ async def call_provider(model: str, messages: list[dict], *,
     # `content`. If one ever doesn't, this embeds and scores its chain of
     # thought as the answer, corrupting a decision_history row rather than
     # failing loudly. Raise instead of falling back if that shows up.
+    raw_calls = getattr(message, "tool_calls", None)
+    tool_calls = [call.model_dump() for call in raw_calls] if raw_calls else None
     content = message.content or ""
-    if not content and allow_reasoning_fallback:
+    if not content and not tool_calls and allow_reasoning_fallback:
         content = getattr(message, "reasoning_content", None) or ""
 
     return ProviderResponse(
@@ -164,4 +167,5 @@ async def call_provider(model: str, messages: list[dict], *,
         cost_cents=cost_cents(model, usage.prompt_tokens, usage.completion_tokens),
         raw=response,
         finish_reason=getattr(response.choices[0], "finish_reason", None),
+        tool_calls=tool_calls,
     )

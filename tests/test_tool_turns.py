@@ -7,8 +7,11 @@ extra decision_history row.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+
+import httpx
 
 import litellm
 import pytest
@@ -38,6 +41,7 @@ class SessionsPool:
 
     def __init__(self):
         self.sessions: dict[uuid.UUID, dict] = {}
+        self.routes: dict[tuple[uuid.UUID, str], str] = {}
         self.decisions: list[tuple] = []
 
     async def execute(self, query, *args):
@@ -46,22 +50,27 @@ class SessionsPool:
             self.sessions[session_id] = {
                 "task_keywords": keywords, "turn_count": 1,
                 "expected_turn_count": None, "current_threshold": threshold,
-                "current_tier": None, "current_turn_key": None,
             }
         elif "SET turn_count" in query:
             session_id, turn_count, threshold, keywords = args
             self.sessions[session_id].update(
                 turn_count=turn_count, current_threshold=threshold, task_keywords=keywords,
             )
-        elif "SET current_tier" in query:
-            session_id, tier, turn_key = args
-            self.sessions[session_id].update(current_tier=tier, current_turn_key=turn_key)
+        elif "INSERT INTO tool_call_routes" in query:
+            session_id, call_ids, tier = args
+            assert session_id in self.sessions, "route for a session with no row"
+            for call_id in call_ids:
+                self.routes.setdefault((session_id, call_id), tier)
         elif "INSERT INTO decision_history" in query:
             self.decisions.append(args)
         else:
             raise AssertionError(f"unexpected query: {query}")
 
     async def fetchrow(self, query, *args):
+        if "FROM tool_call_routes" in query:
+            session_id, call_id = args
+            tier = self.routes.get((session_id, call_id))
+            return None if tier is None else {**self.sessions[session_id], "tier": tier}
         return self.sessions.get(args[0])
 
 
@@ -208,8 +217,8 @@ def test_tool_result_without_session_is_routed_but_writes_nothing(gateway, pool)
     assert pool.sessions == {}
 
 
-def test_stale_tool_result_does_not_take_a_newer_turns_tier(gateway, pool):
-    gateway["tiers"] = ["gemma-small", "kimi", "qwen3"]
+def test_late_tool_result_keeps_its_own_turns_tier(gateway, pool):
+    gateway["tiers"] = ["gemma-small", "kimi"]
     gateway["replies"] = [reply(tool_calls=[TOOL_CALL]), reply("on it"), reply("late answer")]
     session_id = post(gateway, [{"role": "user", "content": "read app.py"}])["gatoway"]["session_id"]
     post(gateway, [{"role": "user", "content": "actually, summarize the README"}], session_id)
@@ -217,10 +226,82 @@ def test_stale_tool_result_does_not_take_a_newer_turns_tier(gateway, pool):
 
     late = post(gateway, tool_round("read app.py"), session_id)
 
-    assert gateway["calls"][2]["tier"] == "qwen3"  # re-routed, not kimi
-    assert late["gatoway"]["continued_turn"] is False
+    assert gateway["calls"][2]["tier"] == "gemma-small"  # A's tier, not B's kimi
+    assert late["gatoway"]["continued_turn"] is True
     assert pool.sessions[uuid.UUID(session_id)] == stored
     assert len(pool.decisions) == 2
+
+
+def test_identical_prompts_route_results_by_tool_call_id(gateway, pool):
+    gateway["tiers"] = ["gemma-small", "kimi"]
+    gateway["replies"] = [
+        reply(tool_calls=[{**TOOL_CALL, "id": "call_a"}]),
+        reply(tool_calls=[{**TOOL_CALL, "id": "call_b"}]),
+        reply("b done"), reply("a done"),
+    ]
+    user = [{"role": "user", "content": "read app.py"}]
+    session_id = post(gateway, user)["gatoway"]["session_id"]
+    post(gateway, user, session_id)
+
+    post(gateway, tool_round("read app.py", "call_b"), session_id)
+    post(gateway, tool_round("read app.py", "call_a"), session_id)
+
+    assert [call["tier"] for call in gateway["calls"]] == ["gemma-small", "kimi", "kimi", "gemma-small"]
+
+
+async def test_slow_older_classification_cannot_steal_a_newer_turns_route(monkeypatch, pool):
+    b_done = asyncio.Event()
+    calls = []
+
+    async def fake_classify(text, pool, current_threshold):
+        if text == "turn a":
+            await b_done.wait()  # A classifies last
+        tier = "gemma-small" if text == "turn a" else "kimi"
+        return RoutingDecision(
+            tier=tier, confidence=0.9, low_confidence=False, calculated_difficulty=0.1,
+            matched_routing_id=uuid.uuid4(), input_embedding=FAKE_EMBEDDING,
+        )
+
+    async def fake_breaker_call(self, tier, messages, **kwargs):
+        calls.append(tier)
+        last = messages[-1]
+        if last["role"] == "tool":
+            return reply("done")
+        return reply(tool_calls=[{**TOOL_CALL, "id": "call_" + last["content"][-1]}])
+
+    monkeypatch.setattr(app_module, "classify", fake_classify)
+    monkeypatch.setattr(app_module.CircuitBreaker, "call", fake_breaker_call)
+    session_id = str(uuid.uuid4())
+    transport = httpx.ASGITransport(app=app_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as client:
+        async def send(messages):
+            resp = await client.post("/v1/chat/completions", json={
+                "messages": messages, "tools": TOOLS, "session_id": session_id,
+            })
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        await send([{"role": "user", "content": "first"}])  # create the session
+        turn_a = asyncio.create_task(send([{"role": "user", "content": "turn a"}]))
+        await asyncio.sleep(0)
+        await send([{"role": "user", "content": "turn b"}])
+        b_done.set()
+        await turn_a
+
+        result_b = await send(tool_round("turn b", "call_b"))
+
+    assert result_b["gatoway"]["continued_turn"] is True
+    assert result_b["gatoway"]["tier"] == "kimi"
+
+
+def test_tool_result_for_unknown_session_writes_nothing(gateway, pool):
+    gateway["replies"] = [reply(tool_calls=[TOOL_CALL])]
+    body = post(gateway, tool_round("read app.py"), str(uuid.uuid4()))
+
+    assert body["gatoway"]["continued_turn"] is False
+    assert pool.sessions == {}
+    assert pool.routes == {}
+    assert pool.decisions == []
 
 
 def test_tool_choice_is_forwarded(gateway, pool):
@@ -262,18 +343,36 @@ def test_messages_without_required_content_are_rejected(pool, messages):
     assert resp.status_code == 422
 
 
-def test_provider_rejection_is_a_400_and_does_not_cool_the_tier(monkeypatch, pool):
+def _rejection(kind, model):
+    if kind == "400":
+        return litellm.BadRequestError("bad tools schema", model=model, llm_provider="openai")
+    return litellm.UnprocessableEntityError(
+        "bad tools schema", model=model, llm_provider="openai",
+        response=httpx.Response(422, request=httpx.Request("POST", "http://nrp")),
+    )
+
+
+@pytest.mark.parametrize("kind", ["400", "422"])
+@pytest.mark.parametrize("order", ["rejected,rejected", "rejected,timeout", "timeout,rejected"])
+def test_provider_rejection_is_a_400_and_does_not_cool_the_tier(monkeypatch, pool, kind, order):
     async def fake_classify(text, pool, current_threshold):
         return RoutingDecision(
             tier="gemma-small", confidence=0.9, low_confidence=False, calculated_difficulty=0.1,
             matched_routing_id=uuid.uuid4(), input_embedding=FAKE_EMBEDDING,
         )
 
-    async def rejecting_provider(model, messages, **kwargs):
-        raise litellm.BadRequestError("bad tools schema", model=model, llm_provider="openai")
+    outcomes = order.split(",")
+    attempts = []
+
+    async def provider(model, messages, **kwargs):
+        outcome = outcomes[len(attempts) % 2]
+        attempts.append(model)
+        if outcome == "timeout":
+            raise litellm.Timeout("slow", model=model, llm_provider="openai")
+        raise _rejection(kind, model)
 
     monkeypatch.setattr(app_module, "classify", fake_classify)
-    monkeypatch.setattr("gatoway.circuit_breaker.call_provider", rejecting_provider)
+    monkeypatch.setattr("gatoway.circuit_breaker.call_provider", provider)
     client = TestClient(app_module.app)
     for _ in range(5):  # past the breaker's 3-failure threshold
         resp = client.post("/v1/chat/completions", json={

@@ -270,17 +270,20 @@ Turn boundary: last message role `user` starts a turn; role `tool` continues it.
       request-level `tools`, `tool_choice` forwarded to the provider call
 - [x] `ProviderResponse.tool_calls`; skip the reasoning-content fallback when
       the model returned tool calls; response body returns them
-- [x] `sessions.current_tier` (idempotent `ALTER ... ADD COLUMN IF NOT EXISTS`)
-- [x] New turn: classify as today, store the tier on the session
-- [x] Continuation of the session's current turn (matched by a turn key:
-      index + text of the opening user message): reuse stored tier, no
-      `process_turn`, no classify, no `decision_history` row
-- [x] Any other continuation (no session, unknown session, or a stale turn
-      after a newer user message): classify statelessly; writes no session
-      row, no tier, no `decision_history` row
+- [x] `tool_call_routes (session_id, tool_call_id) -> tier`: every response
+      that issues tool calls records them with the tier that served it.
+      Insert-only, so concurrent or repeated turns can't overwrite each
+      other (a per-session "current tier" slot could, and a turn key of
+      index + text collided on repeated prompts — both tried, both replaced)
+- [x] New turn: classify as today
+- [x] Continuation answering a call this session issued: reuse that call's
+      tier, no `process_turn`, no classify, no `decision_history` row
+- [x] Any other continuation (no session, unknown session, unissued call):
+      classify statelessly; writes no session row, route, or bank row
 - [x] Content required except on assistant tool-call messages; empty
       `messages` is a 422
-- [x] Provider 400/422 -> gateway 400, not counted toward tier cooldown
+- [x] Provider 400/422 -> gateway 400, not counted toward tier cooldown, even
+      when the other provider timed out (either order)
 - [x] Tests replaying a tool chain through the HTTP layer
 
 Blocked: live check. NRP returns 403 for the `.env` token (chat endpoint,
@@ -302,9 +305,10 @@ Built and tested offline. Not yet verified against real NRP models.
   them and does not promote `reasoning_content` to the answer.
 - Real SQL checked against a throwaway Postgres DB: `migrate` twice
   (idempotent), `resume_turn` None before a tier, tier round-trips after
-  `record_tier`. Dev `gatoway` DB migrated 2026-12-21. Any other DB the
-  gateway runs against must be migrated first: `record_tier` runs on every
-  new turn, so a missing column 500s plain chat too. Eval DBs are unaffected
+  `record_tool_calls` (conflicts ignored). Dev `gatoway` DB migrated
+  2026-12-21 (the superseded empty `sessions.current_tier/current_turn_key`
+  columns dropped). Any other DB the gateway runs against must be migrated
+  first, or the first tool-calling response 500s. Eval DBs are unaffected
   (eval.py never uses `SessionTracker`).
 - A turn's bank row carries the first step's response embedding (often
   tool-call JSON). Nothing scores from it: `batch_job` copies it forward,
@@ -316,7 +320,9 @@ Open:
   THROUGH THE GATEWAY (tool call out, tool result replayed, final answer) for
   every model that can serve tool traffic, primaries AND breaker fallbacks.
   Assert the call schema, that the continuation stays on the turn's tier, and
-  that it completes. Gate any model that fails when `tools` is present. A
+  that it completes; include a fallback replay of a tool result WITHOUT
+  `tools`. Gate failing models for any request that declares tools or carries
+  tool-call history or tool results, not only when `tools` is present. A
   direct one-shot litellm probe per primary is only a first filter.
 - Next gaps for real agent harnesses: `stream: true` is silently ignored
   (client gets JSON, not SSE) and array-form `content` is a 422.

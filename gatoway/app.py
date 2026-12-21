@@ -22,7 +22,6 @@ non-goals and TASKS.md's MVP cut list.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
@@ -98,18 +97,12 @@ class ChatCompletionRequest(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
-def _current_turn(messages: list[ChatMessage]) -> tuple[str, str]:
-    """The text that opened the current turn (the last user message) and a
-    key naming that turn: its position in the history plus its text."""
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index].role == "user":
-            break
-    else:
-        # No user turn present: fall back to the last message of any role.
-        index = len(messages) - 1
-    text = messages[index].content or ""
-    key = hashlib.sha256(f"{index}:{text}".encode()).hexdigest()
-    return text, key
+def _last_user_text(messages: list[ChatMessage]) -> str:
+    for msg in reversed(messages):
+        if msg.role == "user":
+            return msg.content or ""
+    # Fall back to the last message of any role if no "user" turn is present.
+    return messages[-1].content or ""
 
 
 # A whole response that is a single fenced block, optionally tagged ```json.
@@ -154,7 +147,7 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
     team_id = request.team_id or DEFAULT_TEAM_ID
     is_new_session = request.session_id is None
     messages = [m.model_dump(exclude_none=True) for m in request.messages]
-    input_text, turn_key = _current_turn(request.messages)
+    input_text = _last_user_text(request.messages)
     provider_kwargs = {
         key: value
         for key, value in (("tools", request.tools), ("tool_choice", request.tool_choice))
@@ -162,15 +155,18 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
     }
     # A tool result continues the user turn that started it; only a new user
     # message starts a turn (and a routing decision).
-    continues_turn = request.messages[-1].role == "tool"
+    last_message = request.messages[-1]
+    continues_turn = last_message.role == "tool"
 
     tracker = SessionTracker(pool)
     tier: str | None = None
     if continues_turn:
-        # Never starts a turn or writes session state. Reuse the tier only
-        # if this is still the session's current turn; otherwise route
+        # Never starts a turn or writes session state. Reuse the tier that
+        # issued this tool call; a call this session never issued is routed
         # statelessly on the turn's text.
-        known = None if is_new_session else await tracker.resume_turn(session_id, turn_key)
+        known = None
+        if not is_new_session and last_message.tool_call_id:
+            known = await tracker.resume_tool_call(session_id, last_message.tool_call_id)
         turn, tier = known or (
             TurnResult(same_session=False, turn_count=0,
                        current_threshold=DEFAULT_THRESHOLD, task_keywords=[]),
@@ -207,8 +203,6 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
                 return _error_response(400, str(context_exc), "context_length_exceeded")
             logger.warning("classifier failed, falling back to %s: %s", tier, exc)
             classifier_failed = True
-        if not continues_turn:
-            await tracker.record_tier(session_id, turn_key, tier)
 
     provider_error: str | None = None
     response: ProviderResponse | None = None
@@ -251,6 +245,12 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
             input_embedding if input_embedding is not None else embed(input_text),
             embed(content or (json.dumps(response.tool_calls) if response.tool_calls else "")),
         )
+
+    # Bind the calls to this tier so their results continue the turn here.
+    # A stateless continuation (no recorded session turn) writes nothing.
+    issued_ids = [call["id"] for call in response.tool_calls or [] if call.get("id")]
+    if issued_ids and (reused_tier or not continues_turn):
+        await tracker.record_tool_calls(session_id, issued_ids, tier)
 
     message: dict[str, Any] = {"role": "assistant", "content": content}
     if response.tool_calls:

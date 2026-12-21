@@ -143,16 +143,18 @@ class SessionTracker:
             task_keywords=keywords,
         )
 
-    async def resume_turn(self, session_id, turn_key: str) -> tuple[TurnResult, str | None] | None:
-        """Tool-result request: return the session's state, plus the tier
-        recorded for `turn_key` if that is still the session's current turn
-        (None for a stale or unrecorded turn). Changes nothing. None if the
-        session is unknown.
+    async def resume_tool_call(self, session_id, tool_call_id: str) -> tuple[TurnResult, str] | None:
+        """Request carrying a tool result: the session's state and the tier
+        that issued `tool_call_id`. Changes nothing. None if this session
+        never issued that call.
         """
         row = await self.pool.fetchrow(
-            "SELECT task_keywords, turn_count, current_threshold, current_tier, current_turn_key "
-            "FROM sessions WHERE session_id = $1",
-            session_id,
+            """
+            SELECT r.tier, s.task_keywords, s.turn_count, s.current_threshold
+            FROM tool_call_routes r JOIN sessions s USING (session_id)
+            WHERE r.session_id = $1 AND r.tool_call_id = $2
+            """,
+            session_id, tool_call_id,
         )
         if row is None:
             return None
@@ -162,14 +164,17 @@ class SessionTracker:
             current_threshold=row["current_threshold"],
             task_keywords=row["task_keywords"] or [],
         )
-        tier = row["current_tier"] if row["current_turn_key"] == turn_key else None
-        return turn, tier
+        return turn, row["tier"]
 
-    async def record_tier(self, session_id, turn_key: str, tier: str) -> None:
-        """Remember the tier that serves this user turn's tool calls."""
+    async def record_tool_calls(self, session_id, tool_call_ids: list[str], tier: str) -> None:
+        """Remember which tier issued these tool calls."""
         await self.pool.execute(
-            "UPDATE sessions SET current_tier = $2, current_turn_key = $3 WHERE session_id = $1",
-            session_id, tier, turn_key,
+            """
+            INSERT INTO tool_call_routes (session_id, tool_call_id, tier)
+            SELECT $1, unnest($2::text[]), $3
+            ON CONFLICT DO NOTHING
+            """,
+            session_id, tool_call_ids, tier,
         )
 
     async def process_turn(self, session_id, text: str) -> TurnResult:

@@ -26,6 +26,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     current_threshold FLOAT DEFAULT 0.5 -- shifted live during the session
 );
 
+-- Tier that issued each tool call; the request carrying that call's result
+-- continues the same user turn on the same tier instead of re-routing.
+CREATE TABLE IF NOT EXISTS tool_call_routes (
+    session_id UUID REFERENCES sessions(session_id),
+    tool_call_id TEXT,
+    tier TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    PRIMARY KEY (session_id, tool_call_id)
+);
+
 CREATE TABLE IF NOT EXISTS decision_history (
     routing_id UUID PRIMARY KEY,
     session_id UUID REFERENCES sessions(session_id),

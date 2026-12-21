@@ -32,9 +32,10 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from gatoway.circuit_breaker import (
+    REQUEST_REJECTED,
     CircuitBreaker,
     TierInCooldownError,
     call_with_classifier_fallback,
@@ -43,13 +44,12 @@ from gatoway.db import close_pool, get_pool
 from gatoway.embeddings import embed
 from gatoway.providers import ProviderResponse
 from gatoway.router import (
-    FALLBACK_RUNG,
     RequestTooLargeError,
     classify,
     estimate_tokens,
     fallback_rung_for_tokens,
 )
-from gatoway.session import SessionTracker
+from gatoway.session import DEFAULT_THRESHOLD, SessionTracker, TurnResult
 
 logger = logging.getLogger("gatoway")
 
@@ -74,11 +74,23 @@ app = FastAPI(title="gatoway", version="0.1.0", lifespan=_lifespan)
 
 class ChatMessage(BaseModel):
     role: str
-    content: str
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+    @model_validator(mode="after")
+    def _content_present(self) -> "ChatMessage":
+        # Only an assistant message that calls tools may omit its text.
+        if self.content is None and not (self.role == "assistant" and self.tool_calls):
+            raise ValueError(f"{self.role} message requires string content")
+        return self
 
 
 class ChatCompletionRequest(BaseModel):
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(min_length=1)
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
     session_id: uuid.UUID | None = None
     team_id: uuid.UUID | None = None
     model: str | None = None  # accepted for OpenAI-shape compat, unused: gatoway picks the model
@@ -88,9 +100,9 @@ class ChatCompletionRequest(BaseModel):
 def _last_user_text(messages: list[ChatMessage]) -> str:
     for msg in reversed(messages):
         if msg.role == "user":
-            return msg.content
+            return msg.content or ""
     # Fall back to the last message of any role if no "user" turn is present.
-    return messages[-1].content
+    return messages[-1].content or ""
 
 
 # A whole response that is a single fenced block, optionally tagged ```json.
@@ -134,11 +146,33 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
     session_id = request.session_id or uuid.uuid4()
     team_id = request.team_id or DEFAULT_TEAM_ID
     is_new_session = request.session_id is None
-    messages = [m.model_dump() for m in request.messages]
+    messages = [m.model_dump(exclude_none=True) for m in request.messages]
     input_text = _last_user_text(request.messages)
+    provider_kwargs = {
+        key: value
+        for key, value in (("tools", request.tools), ("tool_choice", request.tool_choice))
+        if value is not None
+    }
+    # A tool result continues the user turn that started it; only a new user
+    # message starts a turn (and a routing decision).
+    last_message = request.messages[-1]
+    continues_turn = last_message.role == "tool"
 
     tracker = SessionTracker(pool)
-    if is_new_session:
+    tier: str | None = None
+    if continues_turn:
+        # Never starts a turn or writes session state. Reuse the tier that
+        # issued this tool call; a call this session never issued is routed
+        # statelessly on the turn's text.
+        known = None
+        if not is_new_session and last_message.tool_call_id:
+            known = await tracker.resume_tool_call(session_id, last_message.tool_call_id)
+        turn, tier = known or (
+            TurnResult(same_session=False, turn_count=0,
+                       current_threshold=DEFAULT_THRESHOLD, task_keywords=[]),
+            None,
+        )
+    elif is_new_session:
         turn = await tracker.start_session(session_id, team_id, input_text)
     else:
         try:
@@ -147,36 +181,40 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
             # Client supplied a session_id we've never seen -- treat it as
             # the start of a new (client-named) session rather than 500ing.
             turn = await tracker.start_session(session_id, team_id, input_text)
+    reused_tier = tier is not None
 
     classifier_failed = False
-    try:
-        decision = await classify(input_text, pool, turn.current_threshold)
-        tier = decision.tier
-        confidence = decision.confidence
-        calculated_difficulty = decision.calculated_difficulty
-        input_embedding = decision.input_embedding
-    except RequestTooLargeError as exc:
-        return _error_response(400, str(exc), "context_length_exceeded")
-    except Exception as exc:  # noqa: BLE001 - classifier errors are opaque by contract
+    confidence = None
+    calculated_difficulty = None
+    input_embedding = None
+    if tier is None:
         try:
-            tier = fallback_rung_for_tokens(estimate_tokens(input_text))
-        except RequestTooLargeError as context_exc:
-            return _error_response(400, str(context_exc), "context_length_exceeded")
-        logger.warning("classifier failed, falling back to %s: %s", tier, exc)
-        classifier_failed = True
-        confidence = None
-        calculated_difficulty = None
-        input_embedding = embed(input_text)
+            decision = await classify(input_text, pool, turn.current_threshold)
+            tier = decision.tier
+            confidence = decision.confidence
+            calculated_difficulty = decision.calculated_difficulty
+            input_embedding = decision.input_embedding
+        except RequestTooLargeError as exc:
+            return _error_response(400, str(exc), "context_length_exceeded")
+        except Exception as exc:  # noqa: BLE001 - classifier errors are opaque by contract
+            try:
+                tier = fallback_rung_for_tokens(estimate_tokens(input_text))
+            except RequestTooLargeError as context_exc:
+                return _error_response(400, str(context_exc), "context_length_exceeded")
+            logger.warning("classifier failed, falling back to %s: %s", tier, exc)
+            classifier_failed = True
 
     provider_error: str | None = None
     response: ProviderResponse | None = None
     try:
         if classifier_failed:
-            response = await call_with_classifier_fallback(messages, rung=tier)
+            response = await call_with_classifier_fallback(messages, rung=tier, **provider_kwargs)
         else:
-            response = await breaker.call(tier, messages)
+            response = await breaker.call(tier, messages, **provider_kwargs)
     except RequestTooLargeError as exc:
         return _error_response(400, str(exc), "context_length_exceeded")
+    except REQUEST_REJECTED as exc:
+        return _error_response(400, f"provider rejected the request: {exc}", "invalid_request_error")
     except TierInCooldownError as exc:
         provider_error = f"tier '{exc.tier}' is temporarily unavailable (cooldown for {exc.retry_after:.0f}s more)"
     except Exception as exc:  # noqa: BLE001 - provider/breaker errors are opaque
@@ -193,17 +231,31 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
 
     routing_id = uuid.uuid4()
     content = unwrap_fenced_json(response.content)
-    response_embedding = embed(content)
-    await pool.execute(
-        """
-        INSERT INTO decision_history
-            (routing_id, session_id, model_id, calculated_difficulty, confidence,
-             input_embedding, response_embedding)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
-        """,
-        routing_id, session_id, response.model_id, calculated_difficulty, confidence,
-        input_embedding, response_embedding,
-    )
+    # One bank row per user turn: every step of a tool chain embeds the same
+    # user text, so writing each would fabricate neighbor evidence.
+    if not continues_turn:
+        await pool.execute(
+            """
+            INSERT INTO decision_history
+                (routing_id, session_id, model_id, calculated_difficulty, confidence,
+                 input_embedding, response_embedding)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            """,
+            routing_id, session_id, response.model_id, calculated_difficulty, confidence,
+            input_embedding if input_embedding is not None else embed(input_text),
+            embed(content or (json.dumps(response.tool_calls) if response.tool_calls else "")),
+        )
+
+    # Bind the calls to this tier so their results continue the turn here.
+    # A stateless continuation (no recorded session turn) writes nothing.
+    issued_ids = [call["id"] for call in response.tool_calls or [] if call.get("id")]
+    if issued_ids and (reused_tier or not continues_turn):
+        await tracker.record_tool_calls(session_id, issued_ids, tier)
+
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if response.tool_calls:
+        message["content"] = content or None
+        message["tool_calls"] = response.tool_calls
 
     logger.info(
         "request ok session=%s tier=%s model=%s classifier_failed=%s confidence=%s "
@@ -219,7 +271,7 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
+                "message": message,
                 "finish_reason": response.finish_reason or "stop",
             }
         ],
@@ -234,6 +286,7 @@ async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
             "tier": tier,
             "model_id": response.model_id,
             "classifier_failed": classifier_failed,
+            "continued_turn": reused_tier,
             "confidence": confidence,
             "calculated_difficulty": calculated_difficulty,
             "cost_cents": response.cost_cents,

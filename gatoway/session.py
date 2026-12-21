@@ -143,6 +143,40 @@ class SessionTracker:
             task_keywords=keywords,
         )
 
+    async def resume_tool_call(self, session_id, tool_call_id: str) -> tuple[TurnResult, str] | None:
+        """Request carrying a tool result: the session's state and the tier
+        that issued `tool_call_id`. Changes nothing. None if this session
+        never issued that call.
+        """
+        row = await self.pool.fetchrow(
+            """
+            SELECT r.tier, s.task_keywords, s.turn_count, s.current_threshold
+            FROM tool_call_routes r JOIN sessions s USING (session_id)
+            WHERE r.session_id = $1 AND r.tool_call_id = $2
+            """,
+            session_id, tool_call_id,
+        )
+        if row is None:
+            return None
+        turn = TurnResult(
+            same_session=True,
+            turn_count=row["turn_count"] or 0,
+            current_threshold=row["current_threshold"],
+            task_keywords=row["task_keywords"] or [],
+        )
+        return turn, row["tier"]
+
+    async def record_tool_calls(self, session_id, tool_call_ids: list[str], tier: str) -> None:
+        """Remember which tier issued these tool calls."""
+        await self.pool.execute(
+            """
+            INSERT INTO tool_call_routes (session_id, tool_call_id, tier)
+            SELECT $1, unnest($2::text[]), $3
+            ON CONFLICT DO NOTHING
+            """,
+            session_id, tool_call_ids, tier,
+        )
+
     async def process_turn(self, session_id, text: str) -> TurnResult:
         """Subsequent request in a (possibly) existing session: check
         keyword overlap to decide same-vs-new session, bump turn_count,

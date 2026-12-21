@@ -113,11 +113,7 @@ change, +3 pre-date it). Suite still 404 with `GATOWAY_STRICT_ROUTING=true`
 exported, proving the fixture holds. Env switch confirmed live: unset ->
 floor 0.3; `=true` -> low-evidence routes to Kimi.
 
-NOT landed: `gatoway/router.py` also carries a pre-existing uncommitted
-`fetch_neighbors` extraction (part of the untracked policy-eval work), and the
-whole tree sits on `docs/index-consolidation`. Landing cleanly = get the gate
-(+ its 2 test files + this plan) onto a branch off `main` without dragging the
-unrelated policy-eval work. Awaiting user's call on how to split/land.
+Landed as PR #2 (`f67a014`).
 
 ## Gate — how to flip after validation
 
@@ -137,6 +133,218 @@ into `decision_history`, the bank `decide()` reads from:
 - Strict routing barely calls cheap models, so the bank won't accumulate the
   evidence needed to downgrade — densification must come from the offline
   pipeline, not live traffic.
-- Unmeasured: `app.py`'s classifier-FAILURE path still routes to
-  `FALLBACK_RUNG = gpt-oss` even under strict routing. The screening never
-  exercised that path; leave it or decide separately.
+- Classifier-failure path: `app.py` calls `fallback_rung_for_tokens`, so strict
+  routing sends it to Kimi too. Pinned by
+  `test_classifier_failure_under_strict_routing_falls_back_to_kimi` (2026-11-26).
+---
+
+# Plan: routing digest for long prompts (prototype, 2026-10-19)
+
+MiniLM truncates at 256 tokens, so long prompts route on their opening only.
+Prototype a deterministic <=254-token digest: head + cue-word instruction
+sentences from the middle + tail. Prompts that already fit are unchanged.
+Production `embed()` is NOT rewired in this prototype.
+
+- [x] `routing_digest()` prototyped (lost; moved into the probe, production
+      `embeddings.py` unchanged)
+- [x] `scripts/long_prompt_probe.py`: wrap eval prompts in 2K/5K-token filler
+      (instruction at start/middle/end); compare truncate vs digest vs chunk-mean
+      on top-5 neighbor overlap and simulated `decide()` agreement, offline
+      against the p6 checkpoints (no DB, no model calls)
+- [x] Collision check of train prompts under every method (none)
+- [x] Record results + recommendation in a Review section
+
+## Review (2026-10-19)
+
+**Verdict: neither approach is safe to ship. Production is unchanged.**
+
+Probe: 35 eval prompts wrapped in 2K/5K/20K tokens of filler; p6 bank simulated
+offline with the real `decide()`. "route" = same rung as the unwrapped prompt
+under production. Raw output: `artifacts/long_prompt_probe/results.{txt,json}`.
+
+| 5K filler, instruction in middle | top-5 overlap | same rung | cheaper | pricier | ms |
+|---|---:|---:|---:|---:|---:|
+| truncate (today) | 0.08 | 0.14 | 0.06 | 0.80 | 8 |
+| single digest | 0.08 | 0.17 | 0.09 | 0.74 | 23 |
+| maxsim_cue | 0.71 | 0.80 | 0.09 | 0.11 | 25 |
+
+| Pure filler (no request) | routed on evidence, default | strict |
+|---|---:|---:|
+| truncate, 2K / 5K / 20K | 0.11 / 0.14 / 0.20 | 0.00 / 0.00 / 0.00 |
+| maxsim_cue, 2K / 5K / 20K | 0.91 / 0.89 / 0.97 | 0.11 / 0.17 / 0.91 |
+
+- Single <=254-token digest: safe (no invented evidence) but barely helps;
+  filler fills its budget and mean pooling dilutes the instruction.
+- Max-sim recovers the instruction (80% same rung) but invents evidence:
+  the max over many filler paragraphs clears the 0.3/0.4 floors for almost any
+  text, and at 20K it pushes strict routing cheaper (31-46% of cases).
+- No floor separates them: pure-filler best match 0.41-0.48; real wrapped
+  prompts p10/p50 0.43/0.54; even unwrapped prompts have p10 0.44.
+- "Inline" placement (instruction inside a filler paragraph) is the realistic
+  floor for max-sim: 40-54% same rung.
+- Fixed in-run: cue ranking now runs over ALL segments before capping (earlier
+  cap could drop the true last paragraph).
+- Limits: filler is this repo's own docs, which mention bank task families,
+  so it is a harsh null; bank has no long prompts; metric is agreement, not
+  answer quality.
+
+Options not yet tried: route per segment and require agreement; a long-context
+embedding model; bootstrapping long prompts into the bank.
+
+**Closed 2026-11-26.** Escalate-only (max-sim may only move pricier than
+truncate) is ruled out by arithmetic on `results.json`. Its same-rung rate can't
+exceed 1 - truncate's pricier rate, which is 0.20 whenever the instruction isn't
+at the start (0.57 at the start). Under strict, truncate already falls to Kimi,
+so escalate-only equals truncate. Parked because there's no evidence the
+problem occurs. The `gatoway` DB holds 106 rows, the newest from 2026-09-06,
+with no prompt text stored, so live prompt length can't be measured. Revisit
+only if real traffic shows >256-token prompts (store a token count per request
+first).
+
+---
+
+# Plan: clean the canonical bank (2026-11-26)
+
+`gatoway_eval_measured_20261008_p6` (still the `policy_eval` default) predates
+`990121c`, so about 40 of its rows score truncated reasoning fragments. The p7
+re-bootstrap into `gatoway_eval_measured_20261015_p7` stopped at 10/102 on
+2026-10-15 because NRP was slow. Full notes are in stash@{0}, `tasks/todo.md`.
+
+- [x] Fingerprints of the 11 p7 checkpoints still match current code (no
+      fingerprinted file changed since 990121c), so resume is valid
+- [x] NRP probe: qwen3/glm-5/gemma-small ~3-6s; **kimi ServiceUnavailable
+      (upstream connect error, 3/3)**
+- [~] Resume launched 2026-11-26 under caffeinate; log
+      `artifacts/bootstrap_p7_resume_20261126.log`. Kimi cells fail fast and stay
+      unscored; a later resume refills only those. **Stopped at 17/102**
+      (`shared_database_split`, the first rubric prompt) with
+      `JudgeInfrastructureError`: Kimi is the judge and still down. No 0 rows
+      were written. p7 has 16 prompts: 8 rungs on 1-11, 7 rungs (no kimi) on 12-16
+- [ ] **Resume from tag `p7-bootstrap-base` (03584a3), never from main.**
+      `fingerprint()` hashes the raw bytes of `providers.py`, and the
+      tool-call change (PR #3) edited it, so current code mismatches all 17
+      checkpoints (checked 2026-12-21: base 17/17 match, branch 0/17). The
+      edit is a no-op for bootstrap (no `tools` sent), but don't re-stamp or
+      delete checkpoints. Pin the code instead. `PYTHONPATH` is required,
+      because the venv's editable install otherwise imports the main checkout:
+      `git worktree add ../gatoway-p7 p7-bootstrap-base && cd ../gatoway-p7 &&
+      set -a && . ../gatoway/.env && set +a && PYTHONPATH=$PWD caffeinate -i
+      ../gatoway/.venv/bin/python -m gatoway.bootstrap_bank --database
+      gatoway_eval_measured_20261015_p7 --checkpoint
+      ../gatoway/artifacts/gatoway_eval_measured_20261015_p7`. The explicit
+      `--checkpoint` matters: its default is `artifacts/<db>` under the cwd,
+      which in the worktree is empty, so the run would start from scratch.
+- [ ] Resume again once kimi is back, until 816 rows and no provider failures.
+      A resume refills only cells with no cached response (provider errors,
+      timeouts). A `TruncatedResponse` cell keeps its cached `responses` entry
+      and is skipped again on every resume. List those from the checkpoints and
+      decide per cell (drop the cached response to retry it, or accept the gap)
+- [ ] Verify: no stored row came from a `finish_reason=length` response;
+      diff p6 vs p7 per `row_id`, list the moved rows (expect ~40)
+- [ ] Re-screen: `policy_eval --database gatoway_eval_measured_20261015_p7
+      --output artifacts/policy_eval_p7`; confirm Unresolved 0; compare to p6
+      with matched pairs + same scorer (lessons.md)
+- [ ] Bump `policy_eval --database` and `long_prompt_probe --checkpoints`
+      defaults to p7; update memory pointer
+
+Then, in order:
+1. Strict-gate flip decision. The p7 re-screen alone is not enough: it reuses
+   the existing expanded/scaffold/holdout/probe tasks. Per "Gate — how to flip
+   after validation", first run `bank_density` on p7 plus an independently
+   authored, fresh coding/open-ended eval, and flip only if strict is
+   quality-safe there. Flipping `GATOWAY_STRICT_ROUTING` is a deploy, so the
+   user decides.
+2. Dead-rung analysis (bank-densification plan, Step 6) on p7 under **default**
+   routing only. Rungs unused under strict say nothing. Pruning is a production
+   change.
+3. Sibling truncation caps not yet fixed: `agentic_eval.PROVIDER_MAX_TOKENS=2400`,
+   `eval.py` coding 2048.
+
+Environment: 10 `tests/test_coding_tasks.py` tests fail on host node v26 (it
+rejects `--experimental-transform-types`). They pass on node 22. The Docker
+grader is unaffected.
+
+---
+
+# Plan: tool-call pass-through with per-turn routing (2026-12-21)
+
+Idea from Fireworks Nexus: route once per user turn, and let that model serve
+the turn's tool calls. gatoway can't take agentic traffic today. `ChatMessage`
+requires `content: str` (an assistant tool-call message has `null`), `tools`
+is never forwarded, and `tool_calls` are dropped from the response. If tool
+messages did get through, each step would bump `turn_count` (inflating the
+threshold), re-route mid-turn, and write a near-duplicate `decision_history`
+row per step. (Those rows are unscored, so the router skips them; the cost is
+duplicate history, embedding work, and `batch_job` picking a mid-chain step
+as the session's representative decision.)
+
+Turn boundary: last message role `user` starts a turn; role `tool` continues it.
+
+- [x] Request: `content` optional; accept `tool_calls`, `tool_call_id`, `name`;
+      request-level `tools`, `tool_choice` forwarded to the provider call
+- [x] `ProviderResponse.tool_calls`; skip the reasoning-content fallback when
+      the model returned tool calls; response body returns them
+- [x] `tool_call_routes (session_id, tool_call_id) -> tier`: every response
+      that issues tool calls records them with the tier that served it.
+      Insert-only, so concurrent or repeated turns can't overwrite each
+      other (a per-session "current tier" slot could, and a turn key of
+      index + text collided on repeated prompts — both tried, both replaced)
+- [x] New turn: classify as today
+- [x] Continuation answering a call this session issued: reuse that call's
+      tier, no `process_turn`, no classify, no `decision_history` row
+- [x] Any other continuation (no session, unknown session, unissued call):
+      classify statelessly; writes no session row, route, or bank row
+- [x] Content required except on assistant tool-call messages; empty
+      `messages` is a 422
+- [x] Provider 400/422 -> gateway 400, not counted toward tier cooldown, even
+      when the other provider timed out (either order)
+- [x] Tests replaying a tool chain through the HTTP layer
+
+Blocked: live check. NRP returns 403 for the `.env` token (chat endpoint,
+empty body; `/models` is public). Once refreshed, rerun the per-rung tool
+probe; any rung that can't emit valid tool calls needs a capability gate when
+`tools` is present. Until then tool pass-through is unverified against real
+providers.
+
+## Review (2026-12-21)
+
+Built and tested offline. Not yet verified against real NRP models.
+
+- `tests/test_tool_turns.py` replays tool chains through the HTTP layer with
+  an in-memory sessions table: one classify per user turn, tool steps keep the
+  turn's tier, `turn_count` stays put, one `decision_history` row per turn,
+  `tools`/tool messages reach the provider, `tool_calls` come back with
+  `content: null`. All 4 fail on the pre-change code.
+- `test_providers.py`: a real `litellm.ModelResponse` with tool calls returns
+  them and does not promote `reasoning_content` to the answer.
+- Real SQL checked against a throwaway Postgres DB: `migrate` twice
+  (idempotent), `resume_turn` None before a tier, tier round-trips after
+  `record_tool_calls` (conflicts ignored). Dev `gatoway` DB migrated
+  2026-12-21 (the superseded empty `sessions.current_tier/current_turn_key`
+  columns dropped). Any other DB the gateway runs against must be migrated
+  first, or the first tool-calling response 500s. Eval DBs are unaffected
+  (eval.py never uses `SessionTracker`).
+- A turn's bank row carries the first step's response embedding (often
+  tool-call JSON). Nothing scores from it: `batch_job` copies it forward,
+  the router reads only `input_embedding` + effectiveness.
+- Suite: 458 passed, 29 skipped (`test_coding_tasks.py` excluded, node v26).
+
+Open:
+- Live check once the NRP token works, gating rollout: a full round trip
+  THROUGH THE GATEWAY (tool call out, tool result replayed, final answer) for
+  every model that can serve tool traffic, primaries AND breaker fallbacks.
+  Assert the call schema, that the continuation stays on the turn's tier, and
+  that it completes; include a fallback replay of a tool result WITHOUT
+  `tools`. Gate failing models for any request that declares tools or carries
+  tool-call history or tool results, not only when `tools` is present. A
+  direct one-shot litellm probe per primary is only a first filter.
+- Next gaps for real agent harnesses: `stream: true` is silently ignored
+  (client gets JSON, not SSE) and array-form `content` is a 422.
+- Stickiness is per tier, not per model: the breaker can fail over to the
+  tier's second provider mid-turn.
+- A long tool chain can outgrow the stored tier's context window, and the
+  breaker's estimate counts only message `content` (not `tools` schemas or
+  tool-call arguments), so an oversized turn may reach the provider and fail
+  there rather than get a clean 400. No mid-turn escalation.
+- Bank evidence is all tool-free prompts, so routing tool-heavy turns to cheap
+  rungs is unmeasured.

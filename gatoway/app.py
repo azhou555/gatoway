@@ -43,7 +43,6 @@ from gatoway.db import close_pool, get_pool
 from gatoway.embeddings import embed
 from gatoway.providers import ProviderResponse
 from gatoway.router import (
-    FALLBACK_RUNG,
     RequestTooLargeError,
     classify,
     estimate_tokens,

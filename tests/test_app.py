@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import gatoway.app as app_module
+from gatoway import router
 from gatoway.circuit_breaker import TierInCooldownError
 from gatoway.providers import ProviderResponse
 from gatoway.router import RequestTooLargeError, RoutingDecision
@@ -215,6 +216,30 @@ def test_classifier_failure_falls_back_to_gpt_oss_rung(monkeypatch, fake_pool):
     assert body["gatoway"]["tier"] == "gpt-oss"
     assert body["gatoway"]["model_id"] == "openai/gpt-oss"
     assert body["gatoway"]["confidence"] is None
+
+
+def test_classifier_failure_under_strict_routing_falls_back_to_kimi(monkeypatch, fake_pool):
+    async def fake_classify(text, pool, current_threshold):
+        raise RuntimeError("embedding service unreachable")
+
+    rungs = []
+
+    async def fake_fallback(messages, rung, **kwargs):
+        rungs.append(rung)
+        return make_provider_response("openai/kimi")
+
+    monkeypatch.setattr(router, "STRICT_ROUTING", True)
+    monkeypatch.setattr(app_module, "classify", fake_classify)
+    monkeypatch.setattr(app_module, "call_with_classifier_fallback", fake_fallback)
+
+    resp = TestClient(app_module.app).post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "help me debug this"}]},
+    )
+
+    assert resp.status_code == 200
+    assert rungs == ["kimi"]
+    assert resp.json()["gatoway"]["tier"] == "kimi"
 
 
 def test_circuit_breaker_exhausted_returns_clean_503(monkeypatch, fake_pool):

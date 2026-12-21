@@ -220,14 +220,17 @@ re-bootstrap into `gatoway_eval_measured_20261015_p7` stopped at 10/102 on
       (`shared_database_split`, the first rubric prompt) with
       `JudgeInfrastructureError`: Kimi is the judge and still down. No 0 rows
       were written. p7 has 16 prompts: 8 rungs on 1-11, 7 rungs (no kimi) on 12-16
-- [ ] **Resume from tag `p7-bootstrap-base` (03584a3), never from main.**
+- [ ] **Resume from tag `p7-bootstrap-base` (commit 03584a3; the annotated
+      tag object itself is cfe6504), never from main.**
       `fingerprint()` hashes the raw bytes of `providers.py`, and the
       tool-call change (PR #3) edited it, so current code mismatches all 17
       checkpoints (checked 2026-12-21: base 17/17 match, branch 0/17). The
       edit is a no-op for bootstrap (no `tools` sent), but don't re-stamp or
       delete checkpoints. Pin the code instead. `PYTHONPATH` is required,
-      because the venv's editable install otherwise imports the main checkout:
-      `git worktree add ../gatoway-p7 p7-bootstrap-base && cd ../gatoway-p7 &&
+      because the venv's editable install otherwise imports the main checkout.
+      Once: `git worktree add ../gatoway-p7 p7-bootstrap-base`. Each resume:
+      `cd ../gatoway-p7 && test "$(git rev-parse HEAD)" = "$(git rev-parse
+      'p7-bootstrap-base^{commit}')" &&
       set -a && . ../gatoway/.env && set +a && PYTHONPATH=$PWD caffeinate -i
       ../gatoway/.venv/bin/python -m gatoway.bootstrap_bank --database
       gatoway_eval_measured_20261015_p7 --checkpoint
@@ -243,7 +246,12 @@ re-bootstrap into `gatoway_eval_measured_20261015_p7` stopped at 10/102 on
       diff p6 vs p7 per `row_id`, list the moved rows (expect ~40)
 - [ ] Re-screen: `policy_eval --database gatoway_eval_measured_20261015_p7
       --output artifacts/policy_eval_p7`; confirm Unresolved 0; compare to p6
-      with matched pairs + same scorer (lessons.md)
+      with matched pairs + same scorer (lessons.md). **Also re-screen p6 with
+      current code** (`policy_eval --database gatoway_eval_measured_20261008_p6
+      --output artifacts/policy_eval_p6_rerun`). `policy_eval_p6` ran at 8192
+      tokens / 240s, current code runs 32768 / 600s, and the cap alone moved
+      coding −14.2 → about −1.7. Compare p7 against the rerun, not the old p6
+      artifact, so the delta measures the bank and not the budget
 - [ ] Bump `policy_eval --database` and `long_prompt_probe --checkpoints`
       defaults to p7; update memory pointer
 

@@ -220,6 +220,20 @@ re-bootstrap into `gatoway_eval_measured_20261015_p7` stopped at 10/102 on
       (`shared_database_split`, the first rubric prompt) with
       `JudgeInfrastructureError`: Kimi is the judge and still down. No 0 rows
       were written. p7 has 16 prompts: 8 rungs on 1-11, 7 rungs (no kimi) on 12-16
+- [ ] **Resume from tag `p7-bootstrap-base` (03584a3), never from main.**
+      `fingerprint()` hashes the raw bytes of `providers.py`, and the
+      tool-call change (PR #3) edited it, so current code mismatches all 17
+      checkpoints (checked 2026-12-21: base 17/17 match, branch 0/17). The
+      edit is a no-op for bootstrap (no `tools` sent), but don't re-stamp or
+      delete checkpoints. Pin the code instead. `PYTHONPATH` is required,
+      because the venv's editable install otherwise imports the main checkout:
+      `git worktree add ../gatoway-p7 p7-bootstrap-base && cd ../gatoway-p7 &&
+      set -a && . ../gatoway/.env && set +a && PYTHONPATH=$PWD caffeinate -i
+      ../gatoway/.venv/bin/python -m gatoway.bootstrap_bank --database
+      gatoway_eval_measured_20261015_p7 --checkpoint
+      ../gatoway/artifacts/gatoway_eval_measured_20261015_p7`. The explicit
+      `--checkpoint` matters: its default is `artifacts/<db>` under the cwd,
+      which in the worktree is empty, so the run would start from scratch.
 - [ ] Resume again once kimi is back, until 816 rows and no provider failures.
       A resume refills only cells with no cached response (provider errors,
       timeouts). A `TruncatedResponse` cell keeps its cached `responses` entry

@@ -251,7 +251,12 @@ re-bootstrap into `gatoway_eval_measured_20261015_p7` stopped at 10/102 on
       --output artifacts/policy_eval_p6_rerun`). `policy_eval_p6` ran at 8192
       tokens / 240s, current code runs 32768 / 600s, and the cap alone moved
       coding −14.2 → about −1.7. Compare p7 against the rerun, not the old p6
-      artifact, so the delta measures the bank and not the budget
+      artifact, so the delta measures the bank and not the budget. Share
+      outcomes so run-to-run provider/grader noise cancels: run the p6 rerun
+      first, then copy its `outcomes.json` into `artifacts/policy_eval_p7/`
+      before the p7 run. Outcomes are keyed `run/task/tier`, independent of the
+      bank (the manifest is per directory), so every cell both banks select is
+      scored once and reused. Run both on the same commit (`source_hash`)
 - [ ] Bump `policy_eval --database` and `long_prompt_probe --checkpoints`
       defaults to p7; update memory pointer
 
@@ -346,6 +351,18 @@ Open:
   `tools`. Gate failing models for any request that declares tools or carries
   tool-call history or tool results, not only when `tools` is present. A
   direct one-shot litellm probe per primary is only a first filter.
+- **Tool calling is gated off** (`GATOWAY_TOOL_ROUTING`, default off, 2026-12-21):
+  with it off, any request that declares tools or carries tool history is a
+  400 before any DB write or provider call. Enable only after the migration on
+  that DB, the live round trip below, and the call-ID fix below.
+- **Fix before enabling the gate: upstream call-ID reuse.** `tool_call_routes`
+  is insert-only on `(session_id, tool_call_id)`. A provider that emits
+  deterministic IDs (Kimi K2's parser emits `functions.<name>:<idx>`; others
+  emit `call_0`) reuses IDs across turns, so a later turn's result routes to
+  the first turn's tier. Fix with gateway-owned unique IDs in the response
+  (history is replayed by the client, so no reverse map is needed if the
+  provider accepts arbitrary IDs; check that in the live round trip, Kimi's
+  template parses the ID). Test: two turns, different tiers, same upstream ID.
 - Next gaps for real agent harnesses: `stream: true` is silently ignored
   (client gets JSON, not SSE) and array-form `content` is a 422.
 - Stickiness is per tier, not per model: the breaker can fail over to the

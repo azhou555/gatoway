@@ -1,6 +1,6 @@
 import pytest
 
-from gatoway import router
+from gatoway import app, router
 
 
 @pytest.fixture(autouse=True)
@@ -14,3 +14,9 @@ def _default_strict_routing_off(monkeypatch):
     ``monkeypatch.setattr(router, "STRICT_ROUTING", True)``.
     """
     monkeypatch.setattr(router, "STRICT_ROUTING", False)
+
+
+@pytest.fixture(autouse=True)
+def _default_tool_routing_off(monkeypatch):
+    """Pin the tool-calling gate OFF; tool-path tests opt in."""
+    monkeypatch.setattr(app, "TOOL_ROUTING", False)

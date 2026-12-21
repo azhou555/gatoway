@@ -76,6 +76,7 @@ class SessionsPool:
 
 @pytest.fixture
 def pool(monkeypatch):
+    monkeypatch.setattr(app_module, "TOOL_ROUTING", True)
     pool = SessionsPool()
 
     async def fake_get_pool():
@@ -381,3 +382,18 @@ def test_provider_rejection_is_a_400_and_does_not_cool_the_tier(monkeypatch, poo
         assert resp.status_code == 400
         assert resp.json()["error"]["type"] == "invalid_request_error"
     assert app_module.breaker._state_for("gemma-small").consecutive_failures == 0
+
+
+@pytest.mark.parametrize("payload", [
+    {"messages": [{"role": "user", "content": "hi"}], "tools": TOOLS},
+    {"messages": [{"role": "user", "content": "hi"}], "tool_choice": "auto"},
+    {"messages": tool_round("read it")},
+    {"messages": tool_round("read it")[:2]},
+])
+def test_tool_traffic_is_rejected_while_the_gate_is_off(gateway, pool, monkeypatch, payload):
+    monkeypatch.setattr(app_module, "TOOL_ROUTING", False)
+    resp = gateway["client"].post("/v1/chat/completions", json=payload)
+    assert resp.status_code == 400, resp.text
+    assert "GATOWAY_TOOL_ROUTING" in resp.json()["error"]["message"]
+    assert gateway["calls"] == [] and gateway["classified"] == []
+    assert pool.sessions == {} and pool.decisions == [] and pool.routes == {}

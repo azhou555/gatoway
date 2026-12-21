@@ -27,14 +27,18 @@ what was graded):
   missing     provider/infra error or timeout (NEVER a 0 score)
 
 DECISION RULE (fixed before seeing data):
-  * No verdict unless each model has scored at least half its scheduled cells
-    (timeouts are missing, not failures, so low coverage could flip it).
+  * Missing cells are unknown, not failures. The verdict must survive the
+    worst case for separation (every missing gpt-oss cell a pass, every
+    missing kimi cell a fail, over all scheduled cells); if only the completed
+    cells separate, the result is INCONCLUSIVE.
   * gpt-oss is UNRELIABLE for scaffolding if its pooled full-pass Wilson-95%
     upper bound is below kimi's pooled lower bound.
   * The p6 "syntax flakiness" note HOLDS only if `syntax` outnumbers every
     other gpt-oss failure bucket combined; otherwise it is WRONG.
 
 Resumable: checkpoints every cell to <out>/outcomes.json, skips scored cells.
+The file records the experiment config (models, budget, prompt and grader
+hashes); a resume with a different config refuses to run.
 Writes only under artifacts/scaffold_reliability_*; touches no eval artifact.
 
 Usage: .venv/bin/python scripts/scaffold_reliability.py [--runs 10] [--out DIR]
@@ -42,6 +46,7 @@ Usage: .venv/bin/python scripts/scaffold_reliability.py [--runs 10] [--out DIR]
 import argparse
 import ast
 import asyncio
+import hashlib
 import json
 import math
 import time
@@ -55,6 +60,21 @@ from gatoway.eval import benchmark_tasks
 from gatoway.providers import call_provider, RUNG_BY_NAME
 
 MODELS = ["gpt-oss", "kimi"]  # the scaffold routing targets under `current`
+MAX_TOKENS, TIMEOUT = 8192, 240  # the p6 budget
+GRADER_SOURCES = ("gatoway/bank_corpus.py", "gatoway/code_grader.py")
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def experiment_config(tasks) -> dict:
+    return {
+        "models": {tier: RUNG_BY_NAME[tier].primary for tier in MODELS},
+        "max_tokens": MAX_TOKENS, "temperature": 0, "timeout": TIMEOUT,
+        "prompts": {tid: sha(t.prompt.encode()) for tid, t in sorted(tasks.items())},
+        "grader": sha(b"".join(Path(f).read_bytes() for f in GRADER_SOURCES)),
+    }
 
 
 def wilson(k: int, n: int) -> tuple[float, float]:
@@ -101,6 +121,11 @@ async def main() -> int:
     lock = asyncio.Lock()
     sem = asyncio.Semaphore(3)
     tasks = {t.task_id: t for t in benchmark_tasks("scaffold")}
+    config = experiment_config(tasks)
+    if state.setdefault("_config", config) != config:
+        raise SystemExit(f"{path} was produced under a different config; use a new --out")
+    cells = [(run, tid, tier) for run in range(1, args.runs + 1)
+             for tid in tasks for tier in MODELS]
 
     async def one(run: int, task, tier: str):
         key = f"{run}/{task.task_id}/{tier}"
@@ -114,8 +139,8 @@ async def main() -> int:
                     resp = await asyncio.wait_for(call_provider(
                         RUNG_BY_NAME[tier].primary,
                         [{"role": "user", "content": task.prompt}],
-                        temperature=0, max_tokens=8192,
-                        allow_reasoning_fallback=False), timeout=240)
+                        temperature=0, max_tokens=MAX_TOKENS,
+                        allow_reasoning_fallback=False), timeout=TIMEOUT)
                     if resp.model_id != RUNG_BY_NAME[tier].primary:
                         raise RuntimeError(f"wrong model {resp.model_id}")
                     record["seconds"] = time.monotonic() - started
@@ -137,18 +162,14 @@ async def main() -> int:
                 async with lock:
                     save_state(path, state)
 
-    await asyncio.gather(*[one(run, tasks[tid], tier)
-                           for run in range(1, args.runs + 1)
-                           for tid in tasks for tier in MODELS])
+    await asyncio.gather(*[one(run, tasks[tid], tier) for run, tid, tier in cells])
 
     # ---- report ----
     buckets = ["pass", "logic_fail", "syntax", "no_code", "truncated", "missing"]
     per = defaultdict(lambda: {b: 0 for b in buckets})
     pooled = defaultdict(lambda: {b: 0 for b in buckets})
-    for key, cell in state.items():
-        run, task_id, tier = key.split("/")
-        if int(run) > args.runs:
-            continue
+    for run, task_id, tier in cells:
+        cell = state.get(f"{run}/{task_id}/{tier}", {})
         b = classify(cell, tasks[task_id].language)
         per[(task_id, tier)][b] += 1
         pooled[tier][b] += 1
@@ -164,7 +185,7 @@ async def main() -> int:
                 f"logic={c['logic_fail']} syntax={c['syntax']} "
                 f"no_code={c['no_code']} trunc={c['truncated']} miss={c['missing']}")
 
-    report = ["SCAFFOLD RELIABILITY  (temp=0, max_tokens=8192, graded executably)",
+    report = [f"SCAFFOLD RELIABILITY  (temp=0, max_tokens={MAX_TOKENS}, graded executably)",
               f"runs={args.runs}  models={MODELS}", "", "per (task, model):"]
     for (task_id, tier) in sorted(per):
         report.append(line(f"{task_id}/{tier}", per[(task_id, tier)]))
@@ -179,11 +200,15 @@ async def main() -> int:
     report += ["", "DECISION:"]
     report.append(f"  gpt-oss pass CI upper={g_hi*100:.1f}%  kimi pass CI lower={k_lo*100:.1f}%")
     scheduled = args.runs * len(tasks)
+    worst_g_hi = wilson(g["pass"] + g["missing"], scheduled)[1]
+    worst_k_lo = wilson(k["pass"], scheduled)[0]
     report.append(f"  scored coverage: gpt-oss {gn}/{scheduled}  kimi {kn}/{scheduled}")
-    if min(gn, kn) * 2 < scheduled:
-        report.append("  -> INCONCLUSIVE (under half the cells scored; missing cells could flip it)")
+    report.append(f"  worst case for missing cells: gpt-oss upper={worst_g_hi*100:.1f}%  "
+                  f"kimi lower={worst_k_lo*100:.1f}%")
+    if worst_g_hi < worst_k_lo:
+        report.append("  -> gpt-oss UNRELIABLE vs kimi (holds whatever the missing cells score)")
     elif g_hi < k_lo:
-        report.append("  -> gpt-oss UNRELIABLE vs kimi")
+        report.append("  -> INCONCLUSIVE (completed cells separate; missing cells could erase it)")
     else:
         report.append("  -> NOT separable at this n (gpt-oss CI overlaps kimi)")
     gfail = g["logic_fail"] + g["syntax"] + g["no_code"] + g["truncated"]

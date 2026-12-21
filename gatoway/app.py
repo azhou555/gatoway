@@ -45,6 +45,7 @@ from gatoway.embeddings import embed
 from gatoway.providers import ProviderResponse
 from gatoway.router import (
     RequestTooLargeError,
+    _env_flag,
     classify,
     estimate_tokens,
     fallback_rung_for_tokens,
@@ -56,6 +57,12 @@ logger = logging.getLogger("gatoway")
 # Placeholder team_id used when a request doesn't supply one. Auth/team
 # resolution is out of scope for the MVP (SPEC.md non-goals).
 DEFAULT_TEAM_ID = uuid.UUID("00000000-0000-0000-0000-000000000000")
+
+# Tool calling stays off until every gateway DB is migrated (tool_call_routes)
+# and a live round trip passes for every model that can serve tool traffic.
+# Off: any request that declares tools or carries tool history is a 400,
+# before any DB write or provider call.
+TOOL_ROUTING = _env_flag("GATOWAY_TOOL_ROUTING")
 
 # Single process-wide breaker instance: circuit state is meant to persist
 # across requests (that's the whole point of the cooldown), per
@@ -95,6 +102,11 @@ class ChatCompletionRequest(BaseModel):
     team_id: uuid.UUID | None = None
     model: str | None = None  # accepted for OpenAI-shape compat, unused: gatoway picks the model
     extra: dict[str, Any] = Field(default_factory=dict)
+
+
+def _uses_tools(request: ChatCompletionRequest) -> bool:
+    return (request.tools is not None or request.tool_choice is not None
+            or any(m.role == "tool" or m.tool_calls for m in request.messages))
 
 
 def _last_user_text(messages: list[ChatMessage]) -> str:
@@ -141,6 +153,10 @@ def _error_response(status_code: int, message: str, error_type: str) -> JSONResp
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest) -> JSONResponse:
     start = time.monotonic()
+    if not TOOL_ROUTING and _uses_tools(request):
+        return _error_response(
+            400, "tool calling is disabled on this gateway (GATOWAY_TOOL_ROUTING)",
+            "invalid_request_error")
     pool = await get_pool()
 
     session_id = request.session_id or uuid.uuid4()
